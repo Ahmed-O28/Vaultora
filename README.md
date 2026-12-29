@@ -6,6 +6,7 @@
 
 ## Table of Contents
 - [About the Project](#-about-the-project)
+- [Original lab contributions](#original-lab-contributions)
 - [System Design Building Blocks](#-system-design-building-blocks)
 - [Core Features](#-core-features)
 - [Architecture Overview](#-architecture-overview)
@@ -23,6 +24,14 @@
 The **Online Banking System (OBS)** is an end-to-end financial platform that bridges real-world banking functionality with practical distributed systems architecture.
 
 Beyond standard banking capabilities (money transfers, utility bill payments, transaction histories), this project incorporates foundational **System Design building blocks**—such as database horizontal sharding, consistent hashing, distributed unique ID generation, token bucket rate limiting, Redis caching, and a URL shortening service for tamper-proof digital receipts.
+
+---
+
+## Original lab contributions
+
+Vaultora was a team project for the System Design Lab at SSN College of Engineering. [Ahamed Jaseem](https://github.com/Ahmed-O28) published the team's [original implementation](https://github.com/Ahmed-O28/Vaultora).
+
+[Bharath K](https://github.com/bharathk572) contributed to the Spring Boot backend during the lab, including the [Redis token bucket rate limiter](backend/src/main/java/com/banking/systemdesign/ratelimiter) and [trie-based autocomplete](backend/src/main/java/com/banking/service/BankingAutocompleteService.java) for saved beneficiaries and billers.
 
 ---
 
