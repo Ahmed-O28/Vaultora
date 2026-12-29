@@ -5,17 +5,18 @@
 ---
 
 ## Table of Contents
-- [About the Project](#-about-the-project)
+- [About the Project](#about-the-project)
 - [Original lab contributions](#original-lab-contributions)
-- [System Design Building Blocks](#-system-design-building-blocks)
-- [Core Features](#-core-features)
-- [Architecture Overview](#-architecture-overview)
-- [Tech Stack](#-tech-stack)
-- [Project Structure](#-project-structure)
-- [Getting Started](#-getting-started)
-- [Pre-configured Demo Credentials](#-pre-configured-demo-credentials)
-- [Key API Endpoints](#-key-api-endpoints)
-- [Troubleshooting & FAQ](#-troubleshooting--faq)
+- [System Design Building Blocks](#system-design-building-blocks)
+- [Rate limiting and autocomplete](#rate-limiting-and-autocomplete)
+- [Core Features](#core-features)
+- [Architecture Overview](#architecture-overview)
+- [Tech Stack](#tech-stack)
+- [Project Structure](#project-structure)
+- [Getting Started](#getting-started)
+- [Pre-configured Demo Credentials](#pre-configured-demo-credentials)
+- [Key API Endpoints](#key-api-endpoints)
+- [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -41,11 +42,34 @@ This application demonstrates 7 real-world system design patterns in action:
 
 1. **Horizontal Database Sharding**: Data is distributed across **4 separate PostgreSQL database instances** (`bank_shard1`, `bank_shard2`, `bank_shard3`, `bank_shard4`), proving horizontal scalability beyond a single database bottleneck.
 2. **Consistent Hashing with Virtual Nodes**: An MD5-based consistent hash ring maps user accounts deterministically to shards, ensuring even data distribution and minimal remapping during node scale-up/scale-down.
-3. **Token Bucket Rate Limiting**: Interceptor-level defense preventing DDoS, brute-force attacks, and API exhaustion with configurable token refills and HTTP `429 Too Many Requests` + `Retry-After` response headers.
+3. **Token bucket rate limiting** uses Redis to share request quotas across backend instances.
 4. **Distributed Unique ID Generator**: High-throughput, collision-resistant identifier generator producing global 64-bit unique IDs for transactions and receipts.
-5. **Distributed Key-Value Caching**: Redis-backed cache layer for ultra-low latency lookups of account balances, active user sessions, and short URL mappings.
+5. **Redis caching** stores short-lived autocomplete results by search scope, normalized query and result limit.
 6. **URL Shortener Engine (TinyURL)**: In-house Base62 short-link service creating compact, shareable URLs (`/r/{code}`) for downloadable and verifiable digital transaction receipts.
-7. **Trie Prefix Autocomplete**: High-performance in-memory prefix tree providing instant autocomplete for searching billers and saved beneficiaries.
+7. **Trie prefix search** suggests saved beneficiaries and active billers by name, word or identifier.
+
+---
+
+## Rate limiting and autocomplete
+
+The [rate limiter](backend/src/main/java/com/banking/systemdesign/ratelimiter) consumes tokens in an atomic Redis script using the Redis server clock. Each category has a separate bucket per verified customer or client IP. Login and registration share an IP-based bucket.
+
+| Category | Capacity | Tokens per refill | Interval |
+| --- | ---: | ---: | ---: |
+| Default for `auth`, `mpin`, `transfer`, `bills`, `bene` and `txns` | 10 | 20, capped at capacity | 15 s |
+| `autocomplete` | 30 | 5 | 1 s |
+
+Set `ratelimiter.policies.<category>.capacity`, `refill-rate` and `refill-interval-ms` together in [application.properties](backend/src/main/resources/application.properties) to override the defaults. A rejected request returns HTTP 429 with the seconds until the next refill in both `Retry-After` and `retryAfter`. If Redis is unavailable, each backend instance keeps its own temporary buckets with the same rules. Their balances are independent of Redis. Check `rateLimiter.fallbackDecisions` in `GET /api/metrics` to see how often the fallback was used.
+
+Biller suggestions use the active database catalog. Whole-name prefixes rank ahead of individual words. Beneficiary suggestions include a masked account number and a saved beneficiary ID so people with identical nicknames can be selected separately. The combined endpoint returns at most 20 results. A committed biller status change or beneficiary addition invalidates the affected cache without scanning Redis. Cached entries expire after 300 seconds by default. Set `app.autocomplete.cache-ttl-seconds=0` to disable caching.
+
+### Running the checks
+
+From `backend/`, run `mvn test` for the H2 suite. For the additional integration tests, use a disposable Redis instance and specify its port. The tests create temporary rate limit and autocomplete keys.
+
+```sh
+mvn "-Dspring.data.redis.port=6380" "-Dtest=RedisIntegrationIT" test
+```
 
 ---
 
@@ -191,8 +215,6 @@ Navigate into the `backend` directory and run the application:
 
 ```bash
 cd backend
-./mvnw spring-boot:run
-# or if you have maven installed globally:
 mvn spring-boot:run
 ```
 
@@ -249,7 +271,7 @@ The database automatically seeds test accounts ready for instant testing:
 | **Bills** | `POST` | `/api/bills/pay` | Pay utility bill (Electricity, Gas, etc.) |
 | **Receipts**| `POST` | `/api/shorten` | Generate Base62 short URL for transaction receipt |
 | **Receipts**| `GET` | `/r/{shortCode}` | Public redirect to digital receipt |
-| **Search** | `GET` | `/api/autocomplete/billers?q=...` | Trie prefix autocomplete for billers |
+| **Search** | `GET` | `/api/autocomplete/billers?query=tax&limit=5` | Trie prefix autocomplete for billers |
 | **Admin** | `POST` | `/api/admin/login` | Admin authentication |
 | **Admin** | `GET` | `/api/admin/stats` | System health & shard distribution metrics |
 | **Admin** | `GET` | `/api/admin/customers` | Search & audit customers across all shards |
@@ -262,9 +284,8 @@ The database automatically seeds test accounts ready for instant testing:
 1. **Database connection error on backend startup?**
    Make sure Docker containers are running (`docker compose ps`). Shards 1 through 4 listen on local ports `5432`, `5433`, `5434`, and `5435`.
 2. **Rate Limit exceeded (`429 Too Many Requests`)?**
-   The built-in Token Bucket Rate Limiter restricts rapid-fire API hits. Wait 15 seconds for bucket replenishment.
+   Wait for the number of seconds returned in the `Retry-After` header. Transaction history retries once after that delay.
 3. **Receipt link not opening?**
    Vite's proxy is configured to route `/r/*` requests directly to backend port `8081`. Ensure both frontend and backend are running simultaneously.
 
 ---
-
