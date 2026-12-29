@@ -39,6 +39,8 @@ public class MetricsController {
             rlMetrics.put("avgDecisionLatencyMs", rtb.getAverageDecisionLatencyMs());
             rlMetrics.put("capacity", rtb.getCapacity());
             rlMetrics.put("refillRate", rtb.getRefillRate());
+            rlMetrics.put("refillIntervalMs", rtb.getRefillIntervalMs());
+            rlMetrics.put("fallbackDecisions", rtb.getFallbackCount());
             response.put("rateLimiter", rlMetrics);
         }
         response.put("timestamp", Instant.now().toString());

@@ -1,27 +1,26 @@
 package com.banking.systemdesign.ratelimiter;
 
-/**
- * Component 1: Rate Limiter
- * 
- * Responsibility: Protect sensitive banking endpoints (e.g., login, transfers, bill payments)
- * from abuse, brute force attacks, and denial-of-service spikes.
- * 
- * Future Production Implementation:
- * A distributed Redis token-bucket or sliding-window log to enforce rate limits
- * across multiple backend instances.
- */
 public interface RateLimiter {
+    /** Zero means the request consumed one token. Otherwise wait until the next refill. */
+    record Decision(long retryAfterMs) {
+        public boolean allowed() {
+            return retryAfterMs == 0;
+        }
 
-    /**
-     * Checks if a request identified by the given key (e.g., client IP or account ID) is allowed.
-     *
-     * @param key unique identifier of client or action
-     * @return true if request is permitted, false if rate limited
-     */
-    boolean allowRequest(String key);
+        public long retryAfterSeconds() {
+            return Math.ceilDiv(retryAfterMs, 1000L);
+        }
+    }
 
-    /**
-     * Resets rate limit statistics for the given key (useful for testing).
-     */
-    void reset(String key);
+    Decision acquire(String category, String identity);
+
+    default boolean allowRequest(String key) {
+        return acquire("default", key).allowed();
+    }
+
+    void reset(String category, String identity);
+
+    default void reset(String key) {
+        reset("default", key);
+    }
 }

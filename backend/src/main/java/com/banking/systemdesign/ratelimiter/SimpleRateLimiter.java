@@ -1,61 +1,59 @@
 package com.banking.systemdesign.ratelimiter;
 
-import org.springframework.stereotype.Component;
-
-import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
-/**
- * Trivial in-memory baseline implementation of RateLimiter.
- * Uses a simple per-key fixed-window counter (e.g., maximum 10 requests per minute).
- */
-@Component
+/** Per-process token buckets for development and Redis outages. */
 public class SimpleRateLimiter implements RateLimiter {
+    private record Bucket(int tokens, long lastRefill, long expiresAt) {}
 
-    private final int maxRequestsPerWindow;
-    private final long windowDurationMillis;
-    private final Map<String, RequestCounter> requestCounts = new ConcurrentHashMap<>();
+    private final RateLimitProperties properties;
+    private final LongSupplier clock;
+    private final ConcurrentHashMap<String, Bucket> buckets = new ConcurrentHashMap<>();
+    private final AtomicLong requests = new AtomicLong();
 
     public SimpleRateLimiter() {
-        this(10, 60_000); // 10 requests per 60 seconds by default
+        this(10, 60_000);
     }
 
-    public SimpleRateLimiter(int maxRequestsPerWindow, long windowDurationMillis) {
-        this.maxRequestsPerWindow = maxRequestsPerWindow;
-        this.windowDurationMillis = windowDurationMillis;
+    public SimpleRateLimiter(int capacity, long intervalMs) {
+        this(new RateLimitProperties(capacity, capacity, intervalMs, Map.of()), System::currentTimeMillis);
     }
 
-    @Override
-    public synchronized boolean allowRequest(String key) {
-        long now = Instant.now().toEpochMilli();
-        RequestCounter counter = requestCounts.computeIfAbsent(key, k -> new RequestCounter(now, 0));
-
-        // If window expired, reset counter
-        if (now - counter.windowStartMillis > windowDurationMillis) {
-            counter.windowStartMillis = now;
-            counter.count = 0;
-        }
-
-        if (counter.count < maxRequestsPerWindow) {
-            counter.count++;
-            return true;
-        }
-        return false;
+    SimpleRateLimiter(RateLimitProperties properties, LongSupplier clock) {
+        this.properties = properties;
+        this.clock = clock;
     }
 
     @Override
-    public void reset(String key) {
-        requestCounts.remove(key);
+    public Decision acquire(String category, String identity) {
+        var policy = properties.forCategory(category);
+        if (requests.incrementAndGet() % 256 == 0) {
+            long now = clock.getAsLong();
+            buckets.entrySet().removeIf(entry -> entry.getValue().expiresAt() <= now);
+        }
+
+        // Compute serializes updates only within a bucket. Publish an immutable snapshot for cleanup.
+        Decision[] decision = new Decision[1];
+        buckets.compute(category + ":" + identity, (key, old) -> {
+            long now = clock.getAsLong();
+            if (old == null || now >= old.expiresAt()) {
+                old = new Bucket(policy.capacity(), now, now + policy.ttlMs());
+            }
+            long elapsed = Math.max(0, now - old.lastRefill());
+            long intervals = elapsed / policy.refillIntervalMs();
+            long last = old.lastRefill() + intervals * policy.refillIntervalMs();
+            int tokens = (int) Math.min(policy.capacity(), old.tokens() + intervals * policy.refillRate());
+            decision[0] = new Decision(tokens > 0 ? 0 : policy.refillIntervalMs() - elapsed % policy.refillIntervalMs());
+            return new Bucket(Math.max(0, tokens - 1), last, now + policy.ttlMs());
+        });
+        return decision[0];
     }
 
-    private static class RequestCounter {
-        long windowStartMillis;
-        int count;
-
-        RequestCounter(long windowStartMillis, int count) {
-            this.windowStartMillis = windowStartMillis;
-            this.count = count;
-        }
+    @Override
+    public void reset(String category, String identity) {
+        buckets.remove(category + ":" + identity);
     }
 }

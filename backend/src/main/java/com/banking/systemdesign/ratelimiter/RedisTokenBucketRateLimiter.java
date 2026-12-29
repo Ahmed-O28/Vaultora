@@ -2,182 +2,113 @@ package com.banking.systemdesign.ratelimiter;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.annotation.Primary;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
-import java.util.Collections;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.LongAdder;
 
-/**
- * Distributed Redis-backed Token Bucket Rate Limiter.
- *
- * Uses a Lua script for atomic token consumption across multiple app instances.
- * Falls back to the in-memory SimpleRateLimiter when Redis is unavailable
- * (fail-open
- * for non-critical endpoints, configurable per use case).
- *
- * Key strategy: "rl:{endpoint}:{identifier}" where identifier is the
- * authenticated
- * customer ID or client IP for unauthenticated endpoints.
- */
 @Component
-@Primary
+@EnableConfigurationProperties(RateLimitProperties.class)
 public class RedisTokenBucketRateLimiter implements RateLimiter {
-
     private static final Logger log = LoggerFactory.getLogger(RedisTokenBucketRateLimiter.class);
 
-    private final StringRedisTemplate redisTemplate;
+    // Use the Redis clock so clients on different machines agree on the next refill.
+    // Read, refill, consume and return the remaining wait in a single atomic operation.
+    private static final DefaultRedisScript<Long> SCRIPT = new DefaultRedisScript<>("""
+            local capacity = tonumber(ARGV[1])
+            local rate = tonumber(ARGV[2])
+            local interval = tonumber(ARGV[3])
+            local time = redis.call('TIME')
+            local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+            local bucket = redis.call('HMGET', KEYS[1], 'tokens', 'lastRefill')
+            local tokens = math.min(capacity, tonumber(bucket[1]) or capacity)
+            local last = tonumber(bucket[2]) or now
+            local elapsed = math.max(0, now - last)
+            local steps = math.floor(elapsed / interval)
+            tokens = math.min(capacity, tokens + steps * rate)
+            last = last + steps * interval
+            local wait = 0
+            if tokens > 0 then
+                tokens = tokens - 1
+            else
+                wait = interval - (elapsed % interval)
+            end
+            redis.call('HSET', KEYS[1], 'tokens', tokens, 'lastRefill', last)
+            redis.call('PEXPIRE', KEYS[1], ARGV[4])
+            return wait
+            """, Long.class);
+
+    private final StringRedisTemplate redis;
+    private final RateLimitProperties properties;
     private final SimpleRateLimiter fallback;
-    private final int capacity;
-    private final int refillRate;
-    private final long refillIntervalMs;
+    private final AtomicBoolean degraded = new AtomicBoolean();
+    private final LongAdder allowed = new LongAdder();
+    private final LongAdder rejected = new LongAdder();
+    private final LongAdder fallbackDecisions = new LongAdder();
+    private final LongAdder nanos = new LongAdder();
 
-    // Metrics
-    private final AtomicLong allowedCount = new AtomicLong(0);
-    private final AtomicLong rejectedCount = new AtomicLong(0);
-    private final AtomicLong totalDecisionTimeNanos = new AtomicLong(0);
-    private final AtomicLong decisionCount = new AtomicLong(0);
-
-    /**
-     * Lua script for atomic token bucket operations. This script:
-     * 1. Reads current tokens and last refill time from Redis
-     * 2. Calculates tokens to add based on elapsed time
-     * 3. Attempts to consume one token
-     * 4. Updates the bucket state atomically
-     * Returns: remaining tokens (>= 0 if allowed, -1 if rejected)
-     */
-    private static final String TOKEN_BUCKET_LUA = "local key = KEYS[1]\n" +
-            "local capacity = tonumber(ARGV[1])\n" +
-            "local refillRate = tonumber(ARGV[2])\n" +
-            "local refillIntervalMs = tonumber(ARGV[3])\n" +
-            "local now = tonumber(ARGV[4])\n" +
-            "\n" +
-            "local bucket = redis.call('hmget', key, 'tokens', 'lastRefill')\n" +
-            "local tokens = tonumber(bucket[1])\n" +
-            "local lastRefill = tonumber(bucket[2])\n" +
-            "\n" +
-            "-- Initialize bucket if new\n" +
-            "if tokens == nil then\n" +
-            "  tokens = capacity\n" +
-            "  lastRefill = now\n" +
-            "end\n" +
-            "\n" +
-            "-- Refill tokens based on elapsed time\n" +
-            "local elapsed = now - lastRefill\n" +
-            "if elapsed > 0 then\n" +
-            "  local intervalsElapsed = math.floor(elapsed / refillIntervalMs)\n" +
-            "  if intervalsElapsed > 0 then\n" +
-            "    tokens = math.min(capacity, tokens + (intervalsElapsed * refillRate))\n" +
-            "    lastRefill = lastRefill + (intervalsElapsed * refillIntervalMs)\n" +
-            "  end\n" +
-            "end\n" +
-            "\n" +
-            "-- Try to consume a token\n" +
-            "if tokens > 0 then\n" +
-            "  tokens = tokens - 1\n" +
-            "  redis.call('hmset', key, 'tokens', tokens, 'lastRefill', lastRefill)\n" +
-            "  redis.call('expire', key, math.ceil(capacity / refillRate * refillIntervalMs / 1000) + 60)\n" +
-            "  return tokens\n" +
-            "else\n" +
-            "  redis.call('hmset', key, 'tokens', tokens, 'lastRefill', lastRefill)\n" +
-            "  redis.call('expire', key, math.ceil(capacity / refillRate * refillIntervalMs / 1000) + 60)\n" +
-            "  return -1\n" +
-            "end";
-
-    private final DefaultRedisScript<Long> script;
-
-    public RedisTokenBucketRateLimiter(
-            StringRedisTemplate redisTemplate,
-            SimpleRateLimiter fallback,
-            @Value("${ratelimiter.capacity:10}") int capacity,
-            @Value("${ratelimiter.refill-rate:20}") int refillRate,
-            @Value("${ratelimiter.refill-interval-ms:15000}") long refillIntervalMs) {
-        this.redisTemplate = redisTemplate;
-        this.fallback = fallback;
-        this.capacity = capacity;
-        this.refillRate = refillRate;
-        this.refillIntervalMs = refillIntervalMs;
-
-        this.script = new DefaultRedisScript<>();
-        this.script.setScriptText(TOKEN_BUCKET_LUA);
-        this.script.setResultType(Long.class);
+    public RedisTokenBucketRateLimiter(StringRedisTemplate redis, RateLimitProperties properties) {
+        this.redis = redis;
+        this.properties = properties;
+        this.fallback = new SimpleRateLimiter(properties, System::currentTimeMillis);
     }
 
     @Override
-    public boolean allowRequest(String key) {
+    public Decision acquire(String category, String identity) {
         long start = System.nanoTime();
+        var policy = properties.forCategory(category);
+        Decision decision;
         try {
-            Long result = redisTemplate.execute(
-                    script,
-                    Collections.singletonList("rl:" + key),
-                    String.valueOf(capacity),
-                    String.valueOf(refillRate),
-                    String.valueOf(refillIntervalMs),
-                    String.valueOf(System.currentTimeMillis()));
-            boolean allowed = result != null && result >= 0;
-            if (allowed) {
-                allowedCount.incrementAndGet();
-            } else {
-                rejectedCount.incrementAndGet();
+            Long wait = redis.execute(SCRIPT, List.of(redisKey(category, identity)),
+                    String.valueOf(policy.capacity()), String.valueOf(policy.refillRate()),
+                    String.valueOf(policy.refillIntervalMs()), String.valueOf(policy.ttlMs()));
+            if (wait == null || wait < 0) {
+                throw new IllegalStateException("Missing token bucket decision");
             }
-            return allowed;
-        } catch (Exception e) {
-            log.warn("Redis rate limiter unavailable, falling back to in-memory limiter: {}", e.getMessage());
-            // Fail-open: use in-memory fallback when Redis is down
-            boolean allowed = fallback.allowRequest(key);
-            if (allowed) {
-                allowedCount.incrementAndGet();
-            } else {
-                rejectedCount.incrementAndGet();
+            decision = new Decision(wait);
+            if (degraded.getAndSet(false)) {
+                log.info("Redis rate limiting restored");
             }
-            return allowed;
-        } finally {
-            totalDecisionTimeNanos.addAndGet(System.nanoTime() - start);
-            decisionCount.incrementAndGet();
+        } catch (RuntimeException e) {
+            if (!degraded.getAndSet(true)) {
+                log.warn("Redis rate limiting unavailable, using per-instance buckets: {}", e.getMessage());
+            }
+            fallbackDecisions.increment();
+            decision = fallback.acquire(category, identity);
         }
+        (decision.allowed() ? allowed : rejected).increment();
+        nanos.add(System.nanoTime() - start);
+        return decision;
+    }
+
+    private String redisKey(String category, String identity) {
+        return "rl:" + category + ":" + identity;
     }
 
     @Override
-    public void reset(String key) {
+    public void reset(String category, String identity) {
         try {
-            redisTemplate.delete("rl:" + key);
-        } catch (Exception e) {
-            log.warn("Redis reset failed, resetting in-memory fallback: {}", e.getMessage());
+            redis.delete(redisKey(category, identity));
+        } catch (RuntimeException e) {
+            log.warn("Could not reset the Redis bucket: {}", e.getMessage());
         }
-        fallback.reset(key);
+        fallback.reset(category, identity);
     }
 
-    public long getAllowedCount() {
-        return allowedCount.get();
-    }
-
-    public long getRejectedCount() {
-        return rejectedCount.get();
-    }
-
-    public int getCapacity() {
-        return capacity;
-    }
-
-    public int getRefillRate() {
-        return refillRate;
-    }
-
-    public long getRefillIntervalMs() {
-        return refillIntervalMs;
-    }
+    public long getAllowedCount() { return allowed.sum(); }
+    public long getRejectedCount() { return rejected.sum(); }
+    public long getDecisionCount() { return allowed.sum() + rejected.sum(); }
+    public long getFallbackCount() { return fallbackDecisions.sum(); }
+    public int getCapacity() { return properties.capacity(); }
+    public int getRefillRate() { return properties.refillRate(); }
+    public long getRefillIntervalMs() { return properties.refillIntervalMs(); }
 
     public double getAverageDecisionLatencyMs() {
-        long count = decisionCount.get();
-        if (count == 0)
-            return 0.0;
-        return (totalDecisionTimeNanos.get() / (double) count) / 1_000_000.0;
-    }
-
-    public long getDecisionCount() {
-        return decisionCount.get();
+        long count = getDecisionCount();
+        return count == 0 ? 0 : nanos.sum() / (double) count / 1_000_000.0;
     }
 }
