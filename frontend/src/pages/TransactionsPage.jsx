@@ -53,34 +53,38 @@ export default function TransactionsPage() {
     loadAccounts()
   }, [loadAccounts])
 
-  // Load transactions when account changes
-  const loadTransactions = useCallback(async (accountNum) => {
-    if (!accountNum) return
-    setLoadingTxns(true)
-    setError('')
-    try {
-      const data = await accsApi.getTransactions(accountNum)
-      setTxns(data || [])
-    } catch (err) {
-      setTxns([]) // Do NOT display transactions when rate-limited or in error state
-      const msg = err.message || 'Failed to load transactions.'
-      setError(msg)
-      if (msg.toLowerCase().includes('too many requests')) {
-        setTimeout(() => {
-          setError('')
-          if (accountNum) loadTransactions(accountNum)
-        }, 15000)
-      }
-    } finally {
-      setLoadingTxns(false)
-    }
-  }, [])
+  const [refresh, setRefresh] = useState(0)
+  const retry = () => setRefresh(n => n + 1)
 
   useEffect(() => {
-    if (selected) {
-      loadTransactions(selected)
+    if (!selected) return
+    const controller = new AbortController()
+    let timer
+
+    async function loadTransactions(canRetry) {
+      setLoadingTxns(true)
+      setError('')
+      try {
+        const data = await accsApi.getTransactions(selected, controller.signal)
+        if (!controller.signal.aborted) setTxns(data || [])
+      } catch (err) {
+        if (controller.signal.aborted) return
+        setTxns([])
+        setError(err.message || 'Failed to load transactions.')
+        if (canRetry && err.retryAfterSeconds) {
+          timer = setTimeout(() => loadTransactions(false), err.retryAfterSeconds * 1000)
+        }
+      } finally {
+        if (!controller.signal.aborted) setLoadingTxns(false)
+      }
     }
-  }, [selected, loadTransactions])
+
+    loadTransactions(true)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [selected, refresh])
 
   const handleOpenReceipt = async (tx) => {
     setActiveTxn(tx)
@@ -101,7 +105,7 @@ export default function TransactionsPage() {
 
   const handleRefresh = () => {
     if (selected) {
-      loadTransactions(selected)
+      retry()
     }
   }
 
@@ -166,7 +170,7 @@ export default function TransactionsPage() {
                 className="btn btn-secondary btn-sm"
                 onClick={() => {
                   setError('')
-                  if (selected) loadTransactions(selected)
+                  if (selected) retry()
                 }}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '.4rem' }}
               >

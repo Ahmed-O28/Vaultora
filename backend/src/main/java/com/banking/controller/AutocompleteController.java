@@ -67,12 +67,14 @@ public class AutocompleteController {
             return ResponseEntity.ok(Collections.emptyList());
         }
 
-        int halfLimit = Math.max(2, limit / 2);
-        List<AutocompleteSuggestion> beneficiaries = autocompleteService.suggestBeneficiaries(customerId, query.trim(), halfLimit);
-        List<AutocompleteSuggestion> billers = autocompleteService.suggestBillers(query.trim(), halfLimit);
+        int max = BankingAutocompleteService.boundedLimit(limit);
+        List<AutocompleteSuggestion> beneficiaries = autocompleteService.suggestBeneficiaries(customerId, query, max);
+        List<AutocompleteSuggestion> billers = autocompleteService.suggestBillers(query, max);
 
-        List<AutocompleteSuggestion> combined = new ArrayList<>(beneficiaries);
-        combined.addAll(billers);
+        // Reserve space for both categories, then fill unused slots from the other one.
+        int payees = Math.min(beneficiaries.size(), Math.max((max + 1) / 2, max - billers.size()));
+        List<AutocompleteSuggestion> combined = new ArrayList<>(beneficiaries.subList(0, payees));
+        combined.addAll(billers.subList(0, Math.min(billers.size(), max - payees)));
 
         return ResponseEntity.ok(combined);
     }

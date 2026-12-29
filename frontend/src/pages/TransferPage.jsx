@@ -35,6 +35,11 @@ export default function TransferPage() {
   const [mpinModalOpen, setMpinModalOpen] = useState(false)
   const isTransferringRef = useRef(false)
 
+  const searchBeneficiaries = useCallback((query, signal) => {
+    if (!user?.customerId) return []
+    return autoApi.getBeneficiaries(user.customerId, query, 5, signal)
+  }, [user?.customerId])
+
   // Fetch all accounts and beneficiaries
   const loadData = useCallback(async () => {
     if (!user?.customerId) return
@@ -271,13 +276,14 @@ export default function TransferPage() {
                 {/* 2. Destination Account */}
                 <div className="form-group">
                   <div className="flex justify-between items-center" style={{ marginBottom: '.35rem' }}>
-                    <label htmlFor="tf-dest" style={{ margin: 0, fontWeight: 500 }}>To account (Destination)</label>
+                    <label htmlFor={destinationMode === 'list' ? 'tf-dest-select' : 'tf-dest-auto'} style={{ margin: 0, fontWeight: 500 }}>To account (Destination)</label>
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
                       style={{ padding: '0 .25rem', fontSize: '.8rem', color: 'var(--accent-dark)' }}
                       onClick={() => {
                         setDestinationMode(m => m === 'list' ? 'custom' : 'list')
+                        setCustomSearchQuery('')
                         setForm(f => ({ ...f, destinationAccount: '' }))
                       }}
                     >
@@ -327,15 +333,17 @@ export default function TransferPage() {
                           setForm(f => ({ ...f, destinationAccount: text }))
                         }}
                         onSelect={(item) => {
-                          const matchedBene = beneficiaries.find(b => b.nickname === item.term)
-                          const targetAcc = matchedBene ? matchedBene.beneficiaryAccountNumber : (item.referenceId || item.term)
-                          setForm(f => ({ ...f, destinationAccount: targetAcc }))
+                          const payee = beneficiaries.find(b => b.beneficiaryId === item.beneficiaryId)
+                          if (!payee) {
+                            setForm(f => ({ ...f, destinationAccount: '' }))
+                            setError('This payee is unavailable. Refresh your saved beneficiaries.')
+                            return
+                          }
+                          setError('')
+                          setForm(f => ({ ...f, destinationAccount: payee.beneficiaryAccountNumber }))
                           setCustomSearchQuery(item.displayText || item.term)
                         }}
-                        fetchSuggestions={async (query) => {
-                          if (!user?.customerId) return []
-                          return autoApi.getBeneficiaries(user.customerId, query)
-                        }}
+                        fetchSuggestions={searchBeneficiaries}
                         placeholder="Search payee or type account (e.g. Bob or ACC-1002)..."
                       />
                       {form.destinationAccount && (

@@ -16,19 +16,12 @@ function fmtTime(iso) {
   return new Date(iso).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
 }
 
-const DEFAULT_BILLERS = [
-  { id: 'ELEC-001', name: 'City Electric Co.', category: 'Electricity', status: 'ACTIVE' },
-  { id: 'WATER-001', name: 'Metro Water Authority', category: 'Water', status: 'ACTIVE' },
-  { id: 'GAS-001', name: 'National Gas Ltd.', category: 'Gas', status: 'ACTIVE' },
-  { id: 'INTERNET-001', name: 'Fiber Internet Inc.', category: 'Internet', status: 'ACTIVE' },
-  { id: 'INSURANCE-001', name: 'SafeGuard Insurance', category: 'Insurance', status: 'ACTIVE' },
-  { id: 'PHONE-001', name: 'Mobile Network Corp.', category: 'Mobile', status: 'INACTIVE' },
-]
+const searchBillers = (query, signal) => autoApi.getBillers(query, 6, signal)
 
 export default function BillPayPage() {
   const { user } = useAuth()
   const [accs, setAccs]     = useState([])
-  const [billers, setBillers] = useState(DEFAULT_BILLERS)
+  const [billers, setBillers] = useState([])
   const [history, setHistory] = useState([])
   const [form, setForm]     = useState({ accountNumber: '', billerId: '', amount: '' })
   const [billerMode, setBillerMode] = useState('list') // 'list' | 'search'
@@ -67,16 +60,14 @@ export default function BillPayPage() {
     billerApi.getBillers()
       .then(res => {
         const list = Array.isArray(res) ? res : res?.billers || []
-        if (list.length > 0) {
-          setBillers(list.map(b => ({
-            id: b.billerId || b.id,
-            name: b.name,
-            category: b.category,
-            status: b.status || 'ACTIVE'
-          })))
-        }
+        setBillers(list.map(b => ({
+          id: b.billerId || b.id,
+          name: b.name,
+          category: b.category,
+          status: b.status
+        })))
       })
-      .catch(() => {})
+      .catch(() => setError('Unable to load the biller directory. Please refresh and try again.'))
   }, [user?.customerId])
 
   async function handleAccountChange(num) {
@@ -95,11 +86,16 @@ export default function BillPayPage() {
     if (!amount || amount <= 0) { setError('Enter a valid amount.'); return }
 
     const selectedBiller = billers.find(b => b.id === form.billerId)
-    if (selectedBiller && selectedBiller.status === 'INACTIVE') {
+    if (!selectedBiller) {
+      setError('Choose an active biller from the list or search results.')
+      return
+    }
+    if (selectedBiller.status !== 'ACTIVE') {
       setError(`Cannot process payment: ${selectedBiller.name} is currently marked as INACTIVE. Please select an active partner biller.`)
       return
     }
 
+    isSubmittingRef.current = true
     setLoading(true)
     try {
       const payment = await bills.pay({ ...form, amount })
@@ -343,7 +339,7 @@ export default function BillPayPage() {
 
                 <div className="form-group">
                   <div className="flex justify-between items-center" style={{ marginBottom: '.25rem' }}>
-                    <label htmlFor="bill-biller" style={{ margin: 0 }}>Biller Partner</label>
+                    <label htmlFor={billerMode === 'list' ? 'bill-biller' : 'bill-biller-search'} style={{ margin: 0 }}>Biller Partner</label>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '.5rem' }}>
                       <button
                         type="button"
@@ -352,6 +348,7 @@ export default function BillPayPage() {
                         onClick={() => {
                           setBillerMode(m => m === 'list' ? 'search' : 'list')
                           setBillerQuery('')
+                          setForm(f => ({ ...f, billerId: '' }))
                         }}
                       >
                         {billerMode === 'list' ? 'Search with autocomplete' : 'Choose from list'}
@@ -369,18 +366,20 @@ export default function BillPayPage() {
                         value={billerQuery}
                         onChange={(text) => {
                           setBillerQuery(text)
-                          const exact = billers.find(b => b.name.toLowerCase() === text.trim().toLowerCase())
-                          if (exact) setForm(f => ({ ...f, billerId: exact.id }))
+                          setForm(f => ({ ...f, billerId: '' }))
                         }}
-                        onSelect={(item) => {
-                          const billerId = item.referenceId || item.term
-                          const matchedBiller = billers.find(b => b.id === billerId || b.name.toLowerCase() === item.term.toLowerCase())
-                          const finalId = matchedBiller ? matchedBiller.id : billerId
-                          setForm(f => ({ ...f, billerId: finalId }))
-                          setBillerQuery(matchedBiller ? matchedBiller.name : item.term)
+                        onSelect={item => {
+                          const match = billers.find(b => b.id === item.referenceId && b.status === 'ACTIVE')
+                          if (!match) {
+                            setError('The biller directory changed. Refresh to see the latest options.')
+                            return
+                          }
+                          setError('')
+                          setForm(f => ({ ...f, billerId: match.id }))
+                          setBillerQuery(match.name)
                         }}
-                        fetchSuggestions={(q) => autoApi.getBillers(q, 6)}
-                        placeholder="Type biller name (e.g. Electric, Water, Gas)…"
+                        fetchSuggestions={searchBillers}
+                        placeholder="Search by biller name or ID"
                       />
                       {selectedBiller && (
                         <div style={{ marginTop: '.4rem', fontSize: '.8rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '.4rem .6rem', background: 'var(--bg-warm)', borderRadius: '6px' }}>
@@ -447,7 +446,7 @@ export default function BillPayPage() {
                 </div>
 
                 <button id="btn-bill-submit" type="submit"
-                  className="btn btn-accent btn-full btn-lg" disabled={loading}
+                  className="btn btn-accent btn-full btn-lg" disabled={loading || selectedBiller?.status !== 'ACTIVE'}
                   style={{ marginTop: '.5rem' }}>
                   {loading ? <span className="spinner" /> : 'Pay Bill'}
                 </button>

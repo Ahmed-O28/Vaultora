@@ -1,15 +1,6 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect } from 'react'
 
-/**
- * Enterprise-grade, accessible Autocomplete Input component.
- * Features:
- * - Debounced asynchronous suggestion fetching
- * - Stale network response discard
- * - Full keyboard navigation (ArrowUp, ArrowDown, Enter, Escape)
- * - Safe event propagation blocking (won't submit parent forms or close parent modals)
- * - WAI-ARIA combobox/listbox accessibility semantics
- * - Clean dropdown positioning with loading, error, and empty states
- */
+/** Search only while the user edits. Clearing, closing or selecting cancels pending lookups. */
 export default function AutocompleteInput({
   id = 'autocomplete-input',
   value = '',
@@ -27,77 +18,61 @@ export default function AutocompleteInput({
   const [selectedIndex, setSelectedIndex] = useState(-1)
   const [error, setError] = useState('')
 
-  const containerRef = useRef(null)
-  const inputRef = useRef(null)
-  const reqVersionRef = useRef(0)
+  const [editing, setEditing] = useState(false)
 
-  // Debounced search logic
-  const performSearch = useCallback(async (query) => {
-    if (!fetchSuggestions || !query || query.trim().length === 0) {
-      setSuggestions([])
-      setLoading(false)
-      setIsOpen(false)
-      return
-    }
-
-    const currentVersion = ++reqVersionRef.current
-    setLoading(true)
+  function close() {
+    setEditing(false)
+    setIsOpen(false)
+    setSelectedIndex(-1)
+    setSuggestions([])
+    setLoading(false)
     setError('')
+  }
 
-    try {
-      const items = await fetchSuggestions(query.trim())
-      // Check if this response is the newest requested version
-      if (currentVersion === reqVersionRef.current) {
+  useEffect(() => {
+    const query = value.trim()
+    if (!editing || disabled || !query || !fetchSuggestions) return
+
+    const controller = new AbortController()
+    const { signal } = controller
+    const timer = setTimeout(async () => {
+      setLoading(true)
+      try {
+        const items = await fetchSuggestions(query, signal)
+        if (signal.aborted) return
         setSuggestions(items || [])
         setIsOpen(true)
-        setSelectedIndex(-1)
-      }
-    } catch (err) {
-      if (currentVersion === reqVersionRef.current) {
-        setError('Failed to fetch suggestions')
-        setSuggestions([])
-      }
-    } finally {
-      if (currentVersion === reqVersionRef.current) {
-        setLoading(false)
-      }
-    }
-  }, [fetchSuggestions])
-
-  // Trigger search on value changes (debounced by 250ms)
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      if (value && value.trim().length > 0) {
-        performSearch(value)
-      } else {
-        setSuggestions([])
-        setIsOpen(false)
+      } catch (err) {
+        if (!signal.aborted) {
+          setError(err.message || 'Unable to load suggestions.')
+          setIsOpen(true)
+        }
+      } finally {
+        if (!signal.aborted) setLoading(false)
       }
     }, 250)
 
-    return () => clearTimeout(timer)
-  }, [value, performSearch])
-
-  // Close dropdown on click outside
-  useEffect(() => {
-    function handleClickOutside(e) {
-      if (containerRef.current && !containerRef.current.contains(e.target)) {
-        setIsOpen(false)
-      }
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
     }
-    document.addEventListener('mousedown', handleClickOutside)
-    return () => document.removeEventListener('mousedown', handleClickOutside)
-  }, [])
+  }, [value, editing, disabled, fetchSuggestions])
+
+  function handleChange(e) {
+    close()
+    setEditing(true)
+    onChange?.(e.target.value)
+  }
 
   // Keyboard navigation
   function handleKeyDown(e) {
-    if (!isOpen || suggestions.length === 0) {
-      if (e.key === 'ArrowDown' && suggestions.length > 0) {
-        setIsOpen(true)
-        e.preventDefault()
-      }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      close()
       return
     }
+    if (!isOpen || suggestions.length === 0) return
 
     if (e.key === 'ArrowDown') {
       e.preventDefault()
@@ -108,22 +83,16 @@ export default function AutocompleteInput({
       e.stopPropagation()
       setSelectedIndex(prev => (prev > 0 ? prev - 1 : suggestions.length - 1))
     } else if (e.key === 'Enter') {
-      if (selectedIndex >= 0 && selectedIndex < suggestions.length) {
-        e.preventDefault()
-        e.stopPropagation()
-        handleSelectSuggestion(suggestions[selectedIndex])
-      }
-    } else if (e.key === 'Escape') {
       e.preventDefault()
       e.stopPropagation()
-      setIsOpen(false)
-      setSelectedIndex(-1)
+      if (selectedIndex >= 0 && selectedIndex < suggestions.length) {
+        handleSelectSuggestion(suggestions[selectedIndex])
+      }
     }
   }
 
   function handleSelectSuggestion(item) {
-    setIsOpen(false)
-    setSelectedIndex(-1)
+    close()
     if (onSelect) {
       onSelect(item)
     } else if (onChange) {
@@ -135,21 +104,18 @@ export default function AutocompleteInput({
 
   return (
     <div
-      ref={containerRef}
       className="autocomplete-container"
       style={{ position: 'relative', width: '100%', ...style }}
     >
       <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
         <input
-          ref={inputRef}
           id={id}
           type="text"
           className={`input ${className}`}
           value={value}
-          onChange={e => onChange?.(e.target.value)}
-          onFocus={() => {
-            if (suggestions.length > 0) setIsOpen(true)
-          }}
+          onChange={handleChange}
+          onBlur={close}
+          onFocus={() => setEditing(true)}
           onKeyDown={handleKeyDown}
           placeholder={placeholder}
           disabled={disabled}
@@ -208,7 +174,7 @@ export default function AutocompleteInput({
                 textAlign: 'center'
               }}
             >
-              No matching suggestions found
+              {error || 'No matching suggestions found'}
             </li>
           ) : (
             suggestions.map((item, idx) => {
@@ -219,6 +185,7 @@ export default function AutocompleteInput({
                   id={`${id}-opt-${idx}`}
                   role="option"
                   aria-selected={isSelected}
+                  onMouseDown={event => event.preventDefault()}
                   onClick={() => handleSelectSuggestion(item)}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   style={{

@@ -2,71 +2,72 @@ package com.banking.systemdesign.autocomplete;
 
 import com.banking.dto.AutocompleteSuggestion;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
-/**
- * Prefix Tree (Trie) specialized for domain banking suggestions (beneficiaries, billers).
- * Supports case-insensitive prefix searching in O(prefix_length) time.
- */
+/** Build one index per search scope. Whole names take precedence over word matches. */
 public class BankingTrie {
+    private final TrieNode names = new TrieNode();
+    private final TrieNode aliases = new TrieNode();
 
-    private final TrieNode root = new TrieNode();
-
-    public synchronized void insert(String term, AutocompleteSuggestion suggestion) {
-        if (term == null || term.isBlank()) {
-            return;
+    public void indexName(String name, AutocompleteSuggestion suggestion) {
+        String normalized = name.strip().replaceAll("\\s+", " ");
+        insert(names, normalized, suggestion);
+        for (String word : normalized.split("[^\\p{L}\\p{N}]+")) {
+            if (!word.equals(normalized)) insert(aliases, word, suggestion);
         }
-        TrieNode current = root;
-        for (char c : term.toLowerCase().toCharArray()) {
-            current.children.putIfAbsent(c, new TrieNode());
-            current = current.children.get(c);
-        }
-        current.isEndOfWord = true;
-        current.suggestions.add(suggestion);
     }
 
-    public synchronized List<AutocompleteSuggestion> searchPrefix(String prefix, int limit) {
-        if (prefix == null || prefix.isBlank()) {
-            return Collections.emptyList();
-        }
-
-        TrieNode current = root;
-        for (char c : prefix.toLowerCase().toCharArray()) {
-            current = current.children.get(c);
-            if (current == null) {
-                return Collections.emptyList(); // Prefix not found
-            }
-        }
-
-        List<AutocompleteSuggestion> results = new ArrayList<>();
-        collectSuggestions(current, results, limit <= 0 ? 5 : limit);
-        return results;
+    public void insert(String term, AutocompleteSuggestion suggestion) {
+        insert(aliases, term, suggestion);
     }
 
-    private void collectSuggestions(TrieNode node, List<AutocompleteSuggestion> results, int limit) {
-        if (node == null || results.size() >= limit) {
-            return;
+    private void insert(TrieNode node, String term, AutocompleteSuggestion suggestion) {
+        if (term == null || term.isBlank()) return;
+        for (char c : term.toLowerCase(Locale.ROOT).toCharArray()) {
+            node = node.children.computeIfAbsent(c, ignored -> new TrieNode());
         }
-        if (node.isEndOfWord) {
-            for (AutocompleteSuggestion s : node.suggestions) {
-                if (results.size() >= limit) break;
-                // Avoid duplicate suggestions in same search
-                if (!results.contains(s)) {
-                    results.add(s);
-                }
-            }
+        node.suggestions.add(suggestion);
+    }
+
+    public List<AutocompleteSuggestion> searchPrefix(String prefix, int limit) {
+        if (prefix == null || prefix.isBlank()) return List.of();
+        int max = limit > 0 ? limit : 5;
+        String query = prefix.toLowerCase(Locale.ROOT);
+        // The same object may be indexed under multiple words and an identifier.
+        Set<AutocompleteSuggestion> results = new LinkedHashSet<>();
+        collect(find(names, query), results, max);
+        if (results.size() < max) collect(find(aliases, query), results, max);
+        return List.copyOf(results);
+    }
+
+    private TrieNode find(TrieNode node, String query) {
+        for (char c : query.toCharArray()) {
+            node = node.children.get(c);
+            if (node == null) break;
         }
-        for (TrieNode child : node.children.values()) {
-            collectSuggestions(child, results, limit);
-            if (results.size() >= limit) {
-                break;
-            }
+        return node;
+    }
+
+    private void collect(TrieNode node, Set<AutocompleteSuggestion> results, int limit) {
+        if (node == null) return;
+        for (var suggestion : node.suggestions) {
+            results.add(suggestion);
+            if (results.size() >= limit) return;
+        }
+        for (var child : node.children.values()) {
+            collect(child, results, limit);
+            if (results.size() >= limit) return;
         }
     }
 
     private static class TrieNode {
-        Map<Character, TrieNode> children = new TreeMap<>();
-        boolean isEndOfWord = false;
-        List<AutocompleteSuggestion> suggestions = new ArrayList<>();
+        final Map<Character, TrieNode> children = new TreeMap<>();
+        final List<AutocompleteSuggestion> suggestions = new ArrayList<>();
     }
 }

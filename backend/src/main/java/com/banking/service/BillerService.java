@@ -18,8 +18,11 @@ public class BillerService {
 
     private final BillerRepository billerRepository;
 
-    public BillerService(BillerRepository billerRepository) {
+    private final AutocompleteCache autocompleteCache;
+
+    public BillerService(BillerRepository billerRepository, AutocompleteCache autocompleteCache) {
         this.billerRepository = billerRepository;
+        this.autocompleteCache = autocompleteCache;
     }
 
     public List<Biller> getAllBillers() {
@@ -46,6 +49,7 @@ public class BillerService {
         biller.setStatus(validatedStatus);
         biller.setLastUpdated(Instant.now());
         Biller saved = billerRepository.save(biller);
+        autocompleteCache.invalidateAfterCommit("billers");
         log.info("Admin updated biller {} ('{}') status to {}", billerId, biller.getName(), validatedStatus);
         return saved;
     }

@@ -70,8 +70,11 @@ async function request(path, options = {}) {
 
     // For 429 Too Many Requests, provide a user-friendly message
     if (res.status === 429) {
-      const retryAfter = res.headers.get('Retry-After') || '15'
-      msg = `Too many requests. Please try again in ${retryAfter} seconds.`
+      const value = Number(res.headers.get('Retry-After') || errorBody?.retryAfter)
+      const seconds = Number.isSafeInteger(value) && value > 0 ? value : 15
+      const error = new Error(`Too many requests. Try again in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`)
+      error.retryAfterSeconds = seconds
+      throw error
     }
 
     throw new Error(msg)
@@ -91,7 +94,7 @@ export const auth = {
 export const accounts = {
   getAll: () => request('/accounts'),
   getByNumber: (num) => request(`/accounts/${num}`),
-  getTransactions: (num) => request(`/accounts/${num}/transactions`),
+  getTransactions: (num, signal) => request(`/accounts/${num}/transactions`, { signal }),
   getForCustomer: (customerId) => request(`/customers/${customerId}/accounts`),
 }
 
@@ -206,13 +209,13 @@ export const receipts = {
 
 // ── Trie Autocomplete ─────────────────────────────────────────────────────────
 export const autocomplete = {
-  getBeneficiaries: (customerId, query, limit = 5) => {
+  getBeneficiaries: (customerId, query, limit = 5, signal) => {
     const q = encodeURIComponent(query || '')
-    return request(`/customers/${customerId}/autocomplete/beneficiaries?query=${q}&limit=${limit}`)
+    return request(`/customers/${customerId}/autocomplete/beneficiaries?query=${q}&limit=${limit}`, { signal })
   },
-  getBillers: (query, limit = 5) => {
+  getBillers: (query, limit = 5, signal) => {
     const q = encodeURIComponent(query || '')
-    return request(`/autocomplete/billers?query=${q}&limit=${limit}`)
+    return request(`/autocomplete/billers?query=${q}&limit=${limit}`, { signal })
   },
   getCombined: (customerId, query, limit = 6) => {
     const q = encodeURIComponent(query || '')

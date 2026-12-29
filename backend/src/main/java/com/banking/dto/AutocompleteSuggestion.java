@@ -6,6 +6,15 @@ public class AutocompleteSuggestion {
     private String category; // "BENEFICIARY" or "BILLER"
     private String referenceId; // masked account number or biller ID
     private String displayText;
+    private Long beneficiaryId;
+
+    public Long getBeneficiaryId() {
+        return beneficiaryId;
+    }
+
+    public void setBeneficiaryId(Long beneficiaryId) {
+        this.beneficiaryId = beneficiaryId;
+    }
 
     public AutocompleteSuggestion() {
     }
